@@ -9,13 +9,6 @@ Hash           :: #import "Hash";
 Math           :: #import "Math";
 Sort           :: #import "Sort";
 String         :: #import "String";
-
-push_state :: (var: Code, val := #code,null) #expand {
-    old := (#insert var);
-    #if val then (#insert var) = (#insert val);
-    `defer (#insert var) = old;
-}
-
 #scope_export
 
 Tweaker_Theme :: struct {
@@ -28,10 +21,7 @@ Tweaker_Theme :: struct {
     checkbox_theme          : GetRect.Checkbox_Theme;
 }
 
-// We define this color type so that you can have vec3s that can be normal inputs or color pickers
-Color  :: #type,isa Math.Vector3;
-Slider :: struct (T: Type) { #as value: T; min, max, step: T; }
-
+// this wraps the tweak struct in a scrollable region
 tweaker :: (
     content_rect :  GetRect.Rect,
     row_height   :  float,
@@ -45,27 +35,34 @@ tweaker :: (
     row_rect.y    -= theme.scroll;
     base          := tweaks.(*void);
     for type_info(T).members {
-        // The compiletime-runtime double reacharound is kinda lame and a 999 violation, but whatever....
-        tweaker_row(*row_rect, Any.{it.type, base+it.offset_in_bytes}, it.name, theme);
+        if it.flags & .OVERLAY continue;
+        tweaker(*row_rect, tweaks, it, theme);
     }
     GetRect.end_scrollable_region(state, 0, row_rect.y, *theme.scroll);
 }
 
 // r is modified to be placed at the next row
-tweaker_row :: (r: *GetRect.Rect, value: Any, name: string, using theme: *Tweaker_Theme) {
+tweaker :: (r: *GetRect.Rect, base: *void, info: Type_Info_Struct_Member, using theme: *Tweaker_Theme) {
+    value := Any.{info.type, base+info.offset_in_bytes};
+    
     id := cast,no_check(s64) value.value_pointer;
-    defer r.y += r.h;
     
     // TODO: checkbox.....
-    
     name_rect, widget_rect := GetRect.cut_left(r, r.w*0.5, 1);
-    GetRect.label(name_rect, name, *label_theme);
+    handled := true;
+    defer if handled {
+        GetRect.label(name_rect, info.name, *label_theme);
+        r.y += r.h;
+    }
     
-    if value.type == type_info(Color) {
+    if value.type == type_info(Math.Vector3) && Basic.array_find(info.notes, "Color") {
         // There is a bug in the getrect color picker where the number_inputs do not set loc and identifier
         // resulting in typing into one effecting all which sucks, but I do not want to fix that rn so beware!!
         // TODO: fix that bug ya bum and mail it in...
-        push_state(GetRect.disable_the_duplicate_widget_error, true);
+        old := GetRect.disable_the_duplicate_widget_error;
+        GetRect.disable_the_duplicate_widget_error = true;
+        defer GetRect.disable_the_duplicate_widget_error = old;
+        
         color_picker_aspect_ratio :: 1.2;
         color_picker_rect := GetRect.Rect.{r.x, r.y+r.h, r.w, r.w*color_picker_aspect_ratio};
         as_vec3 := value.value_pointer.(*Math.Vector3);
@@ -74,39 +71,38 @@ tweaker_row :: (r: *GetRect.Rect, value: Any, name: string, using theme: *Tweake
         return;
     }
     
-    // Maybe this vector stuff is a bit silly and the user should just have sepererate tweaks for each component.....
-    if value.type == type_info(Math.Vector2) {
-        x_rect, y_rect := GetRect.cut_left(widget_rect, widget_rect.w/2);
-        as_vec2 := value.value_pointer.(*Math.Vector2);
-        GetRect.number_input(x_rect, Basic.tprint("%", as_vec2.x), *as_vec2.x, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        GetRect.number_input(y_rect, Basic.tprint("%", as_vec2.y), *as_vec2.y, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        return;
-    }
-    
-    if value.type == type_info(Math.Vector3) {
-        x_rect, rest   := GetRect.cut_left(widget_rect, widget_rect.w/3);
-        y_rect, z_rect := GetRect.cut_left(rest, rest.w/2);
-        as_vec3 := value.value_pointer.(*Math.Vector3);
-        GetRect.number_input(x_rect, Basic.tprint("%", as_vec3.x), *as_vec3.x, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        GetRect.number_input(y_rect, Basic.tprint("%", as_vec3.y), *as_vec3.y, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        GetRect.number_input(z_rect, Basic.tprint("%", as_vec3.z), *as_vec3.z, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        return;
-    }
-    
-    if value.type == type_info(Math.Vector4) {
-        rest := widget_rect;
-        x_rect:, rest    = GetRect.cut_left(rest, rest.w/4);
-        y_rect:, rest    = GetRect.cut_left(rest, rest.w/3);
-        z_rect:, w_rect := GetRect.cut_left(rest, rest.w/2);
-        as_vec4 := value.value_pointer.(*Math.Vector4);
-        GetRect.number_input(x_rect, Basic.tprint("%", as_vec4.x), *as_vec4.x, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        GetRect.number_input(y_rect, Basic.tprint("%", as_vec4.y), *as_vec4.y, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        GetRect.number_input(z_rect, Basic.tprint("%", as_vec4.z), *as_vec4.z, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        GetRect.number_input(w_rect, Basic.tprint("%", as_vec4.z), *as_vec4.w, Math.FLOAT32_MIN, Math.FLOAT32_MAX, *number_input_theme, identifier = id);
-        return;
-    }
-    
     // Generate sliders and number inputs for all supported number types..
+    // TODO: do something nicer than an assert...
+    slider_prefix :: "Slider(";
+    parse_slider_note :: (note: string) -> (min: float, max: float, step: float) #expand {
+        ok: bool;
+        rhs := String.advance(note, slider_prefix.count);
+        
+        min:, ok = String.parse_float(*rhs, ",");
+        Basic.assert(ok, "Could not parse min in Slider not for %", info.name);
+        
+        Basic.assert(xx rhs, "Empty after min");
+        Basic.assert(rhs[0] == ",", "Expected ',' after min '%'", rhs);
+        String.advance(*rhs);
+        
+        max:, ok = String.parse_float(*rhs, ",");
+        Basic.assert(ok, "Could not parse max in Slider not for %", info.name);
+        
+        Basic.assert(xx rhs, "Empty after max");
+        Basic.assert(rhs[0] == ",", "Expected ',' after max");
+        String.advance(*rhs);
+        
+        step:, ok = String.parse_float(*rhs, ",)");
+        Basic.assert(ok, "Could not parse step in Slider not for %", info.name);
+        
+        Basic.assert(xx rhs, "Empty after step");
+        Basic.assert(rhs[0] == ")", "Expected ')' after step");
+        String.advance(*rhs);
+        
+        Basic.assert(!rhs);
+        
+        return min, max, step;
+    }
     #insert -> string {
         Number :: struct { t: Type; min: string; max: string; };
         number_types :: Number.[
@@ -119,11 +115,15 @@ tweaker_row :: (r: *GetRect.Rect, value: Any, name: string, using theme: *Tweake
             { u32, "0", "Math.U32_MAX" },
             { s32, "Math.S32_MIN", "Math.S32_MAX" },
             
-            // { u64, "0", "Math.U64_MAX" }, // this causes slider_format_text_int_default() to choke sadge....
+            // this causes slider_format_text_int_default() to choke sadge....
+            // { u64, "0", "Math.U64_MAX" },
+            
             { s64, "Math.S64_MIN", "Math.S64_MAX" },
             
             { float32, "Math.FLOAT32_MIN", "Math.FLOAT32_MAX" },
-            // { float64, "Math.FLOAT64_MIN", "Math.FLOAT64_MAX" }, // this causes slider() to choke when doing state.current_slide_setting = t; sadge...
+            
+            // this causes slider() to choke when doing state.current_slide_setting = t; sadge...
+            // { float64, "Math.FLOAT64_MIN", "Math.FLOAT64_MAX" },
         ];
         
         sb: Basic.String_Builder;
@@ -131,15 +131,12 @@ tweaker_row :: (r: *GetRect.Rect, value: Any, name: string, using theme: *Tweake
             Basic.print(*sb, #string,\% _JAI
 if value.type == type_info(%1) {
     as_number := value.value_pointer.(*%1);
+    for info.notes if String.begins_with(it, slider_prefix) {
+        min, max, step := parse_slider_note(it);
+        GetRect.slider(widget_rect, as_number, xx min, xx max, xx step, *slider_theme, identifier = id); 
+        return;
+    }
     GetRect.number_input(widget_rect, Basic.tprint("\%", value), as_number, %2, %3, *number_input_theme, identifier = id);
-    return;
-}
-            _JAI, it.t, it.min, it.max);
-            
-            Basic.print(*sb, #string _JAI
-if value.type == type_info(Slider(%1)) {
-    as_slider := value.value_pointer.(*Slider(%1));
-    GetRect.slider(widget_rect, *as_slider.value, as_slider.min, as_slider.max, as_slider.step, *slider_theme, identifier = id);
     return;
 }
             _JAI, it.t, it.min, it.max);
@@ -147,7 +144,24 @@ if value.type == type_info(Slider(%1)) {
         return Basic.builder_to_string(*sb);
     }
     
-    Basic.assert(false, "Unsupported widget_type %", (*value.type).(*Type).*);
+    if info.type.type == .STRUCT {
+        handled = false; // we will advance r ourselves
+        tis := value.type.(*Type_Info_Struct);
+        new_base := value.value_pointer;
+        for member: tis.members {
+            if member.flags & .OVERLAY continue;
+            new_info := member;
+            new_info.notes = ifx new_info.notes else info.notes; // this lets you tag a Vector4 with a Slider note and have all members be sliders
+            new_info.name  = Basic.tprint("%.%", info.name, member.name);
+            tweaker(r, new_base, new_info, theme);
+        }
+        return;
+    }
+    
+    // just draw a label for unsupported types instead of crashing or spamming an error....
+    handled = false;
+    GetRect.label(r, Basic.tprint("%: %", info.name, (*value.type).(*Type).*), *label_theme);
+    r.y += r.h;
 }
 
 modify_source_code_of_anynomous_tweak_struct_with_current_values :: (tweaks: $T, $cc := #caller_code) -> bool {
@@ -162,7 +176,6 @@ modify_source_code_of_anynomous_tweak_struct_with_current_values :: (tweaks: $T,
     }
     mod :: #run -> Mod {
         using Compiler;
-        (#import "ncz/Util").set_printer();
         node := compiler_get_nodes(cc).(*Code_Procedure_Call);
         loc  := make_location(node);
         if node.kind != .PROCEDURE_CALL        then compiler_report("TODO: nice error", loc=loc);
