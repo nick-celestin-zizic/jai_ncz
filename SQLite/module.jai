@@ -9,7 +9,7 @@
 Generator_Options :: struct {
     // Since we open the dbs at compile time and we want the paths to be valid at runtime, you can pass in the
     // location where your existing databases (i.e. dbs without init scripts) are located.
-    compile_time_db_path   := "./";
+    compile_time_db_path := "./";
     
     // Since we inject the code into the scope of the module that imports this module
     // we allow you to specify the module name for the case where you do a named import.
@@ -18,7 +18,7 @@ Generator_Options :: struct {
     // uses those. If you leave these as the default the generated code will assume that you
     // imported those modules without a namespace.
     sqlite_module   := "";
-    // basic_module    := ""; // we only need log_error // TODO: we actually do not need this since we offload to execute_statement which is in this module that imports basic
+    basic_module    := ""; // we only need log_error and array_add
     compiler_module := ""; // we only need get_type
 }
 
@@ -44,11 +44,10 @@ Statement :: struct {
     repr: string;
 }
 
-
 // Since we do so much checking at compile time we do not need to differentiate between all of the different types of sqlite
 // errors. So most of the "high level" API provided by these bindings will return the generic SQLITE_ERROR and log more specific
 // information. The exception to this rule is SQLITE_BUSY because that is a usage error that cannot be checked at compile time
-// and needs to be handled separetely. We do not log anything if that is the error code.
+// and needs to be handled separetely. We do not log anything when we get SQLITE_BUSY.
 Result :: enum s32 {
     OK    :: SQLITE_OK;
     ERROR :: SQLITE_ERROR;
@@ -123,6 +122,7 @@ initialize_context :: (db: *Database, stmt: *Statement) -> (Result, *sqlite3, *s
     return .OK, db.conn, stmt.stmt;
 }
 
+// I am not a find of the current binding situation tbh and maybe the Any route would be nicer but idk....
 execute_statement :: (
     database  : *Database,
     statement : *Statement,
@@ -271,7 +271,7 @@ extract_column :: inline (stmt: *sqlite3_stmt, index: s32, column: *$T) -> bool 
             case s16;  MIN :: Math.S16_MIN.(s64); MAX :: Math.S16_MAX.(s64);
             case u32;  MIN :: 0;                  MAX :: Math.U32_MAX.(s64);
             case s32;  MIN :: Math.S32_MIN.(s64); MAX :: Math.S32_MAX.(s64);
-            case u64;  MIN :: 0;                  MAX :: Math.S64_MAX.(s64); // use s64 max 
+            case u64;  MIN :: 0;                  MAX :: Math.S64_MAX.(s64); // use s64 max since sqlite does not actually support u64
             case; #run Compiler.compiler_report(tprint("TODO: unsupported column type %", T));
             }
             full_sized := sqlite3_column_int64(stmt, index);
@@ -343,20 +343,20 @@ SQLite_Context :: struct {
         loc=loc
     );
     
-    // we much around with the print style so we better reset it!
+    // we muck around with the print style so we better reset it!
     ps := context.print_style;
     defer context.print_style = ps;
     
     {
         using context.print_style;
-        default_format_struct.use_long_form_if_more_than_this_many_members = 1000;
+        default_format_struct.use_long_form_if_more_than_this_many_members = Math.S64_MAX;
         default_format_array.stop_printing_after_this_many_elements = -1;
     }
     
     // this is kinda dumb, but I want to make sure that the columns are valid jai identifiers
     // so I will use the jai lexer module to verify....
     JL :: #import "Jai_Lexer";
-    lx : JL.Lexer;
+    lx :  JL.Lexer;
     not_a_valid_identifier :: (str: string) -> bool #expand {
         lx.input               = str;
         lx.input_cursor        = 0;
@@ -651,14 +651,29 @@ SQLite_Context :: struct {
     }
     P("}\n\n");
     
+    escape_string :: (s: string) #expand {
+        append(*sb, "\"");
+        for 0..s.count-1 {
+            c := s[it];
+            if c == {
+            case 9;    append(*sb, "\\t" .data, 2);
+            case 10;   append(*sb, "\\n" .data, 2);
+            case 13;   append(*sb, "\\r" .data, 2);
+            case 34;   append(*sb, "\\\"".data, 2);
+            case 92;   append(*sb, "\\\\".data, 2);
+            case 0x1f; append(*sb, "\\%" .data, 2);
+            case;      append(*sb, *c, 1);
+            }
+        }
+        append(*sb, "\"");
+    }
+    
     P("SQLite_Connections :: struct {\n");
     for dbs {
         P("    % := ", it.name);
         if sqlite_module P("%.", sqlite_module);
-        P("Database.{path=");
-        print_item_to_builder(*sb, it.path, inside_struct_or_array=true); // so that we can escape stuff
-        P(", init=");
-        print_item_to_builder(*sb, it.init, inside_struct_or_array=true); // so that we can escape stuff
+        P("Database.{path="); escape_string(it.path);
+        P(", init=");         escape_string(it.init);
         P("};\n");
     }
     P("}\n\n");
@@ -696,7 +711,7 @@ SQLite_Context :: struct {
         
         if sqlite_module   P("    using,only(execute_statement) %;\n", sqlite_module);
         if compiler_module P("    using,only(get_type) %;\n", compiler_module);
-        // if basic_module    P("    using,only(log_error, array_reserve) %;\n", basic_module); 
+        if basic_module    P("    using,only(log_error, array_add) %;\n", basic_module); 
         
         if it.return_array_element_type {
             P("    __this   :: type_of(#this);\n");
