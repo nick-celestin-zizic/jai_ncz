@@ -86,14 +86,10 @@ set_printer :: inline ($printers: ..Printer, $options := Deref_Struct_Printer_Op
 }
 
 // this is basically just sprint("%", value), but you can provide a custom printer. Might as well use the Printer type since I already defined it!
-to_string :: (a: Any, printer: Printer = null) -> string {
+to_string :: (a: Any, printers: ..Printer) -> string {
     sb: Basic.String_Builder;
-    if printer {
-        printed := printer(*sb, a, context.print_style.struct_printer_data);
-        Basic.assert(printed);
-    } else {
-        Basic.print_item_to_builder(*sb, a);
-    }
+    for printers if it(*sb, a, context.print_style.struct_printer_data) return Basic.builder_to_string(*sb);
+    Basic.print_item_to_builder(*sb, a);
     return Basic.builder_to_string(*sb);
 }
 
@@ -152,7 +148,7 @@ deref_struct_printer :: (sb: *Basic.String_Builder, _item: Any, _user_data: *voi
 source_code_location_printer :: (sb: *Basic.String_Builder, item: Any, user_data: *void = null) -> bool {
     if item.type != type_info(Source_Code_Location) return false;
     loc := item.value_pointer.(*Source_Code_Location).*;
-    Basic.print(*sb, "%:%,%:", loc.fully_pathed_filename, loc.line_number, loc.character_number);
+    Basic.print(sb, "%:%,%:", loc.fully_pathed_filename, loc.line_number, loc.character_number);
     return true;
 }
 
@@ -164,10 +160,10 @@ code_node_printer :: (sb: *Basic.String_Builder, item: Any, user_data: *void = n
 }
 
 code_printer :: (sb: *Basic.String_Builder, item: Any, user_data: *void = null) -> bool #compile_time {
-    if item.type != type_info(Code) return false;
+    if item.type.type != .CODE return false;
     code := item.value_pointer.(*Code).*;
-    cn   := Compiler.compiler_get_nodes(expr);
-    Program_Print.print_expression(*sb, cn);
+    cn   := Compiler.compiler_get_nodes(code);
+    Program_Print.print_expression(sb, cn);
     return true;
 }
 
@@ -276,215 +272,6 @@ table_content_printer :: (sb: *Basic.String_Builder, item: Any, user_data: *void
     Basic.append(sb, format.end_string);
     
     return true;
-}
-
-
-#if OS == .WINDOWS {
-    fuck :: true;
-    create_smooth_resize_window :: (
-        width: int, height: int, name: string,
-        update_frame: () -> (),
-        last_time_pointer: *float64,  // pointer to a last_time value that gets updated every time update_frame is called
-        desired_framerate: int,
-    ) -> Window_Creation.Window_Type {
-        #if !fuck {
-        moving_window_framerate = desired_framerate;
-        window_proc             = context.input_handler.window_proc;
-        update_proc             = update_frame;
-        saved_context           = *context;
-        context.input_handler.window_proc = my_window_proc;
-        }
-        
-        Windows.SetProcessDPIAware();        
-        Windows.timeBeginPeriod(1); // Windows is very bad at thread-switching by default unless you do this. Sad.
-        
-        hwnd = Window_Creation.create_window(width, height, name);
-        last_time = last_time_pointer;
-        
-        #if !fuck {
-        // Start a thread that makes the application render whenever the windows message pump is stalled.
-        Basic.Initialize(*windows_update_thread);
-        ok := T.thread_init(*windows_update_thread, windows_update_thread_function);
-        Basic.assert(ok, "Failed to init thread!");
-        T.thread_start(*windows_update_thread);
-        }
-        
-        return hwnd;
-    }
-    
-    sleep_to_next_frame :: (wanted_framerate: int) {
-        Basic.assert(xx last_time, "This only works if you created the window with create_smooth_resize_window!");
-        
-        // Calculate how long we need to sleep to hit the wanted_framerate, sleep that many milliseconds -1ms for good measure.
-        delta_seconds_since_last_frame := Basic.seconds_since_init() - last_time.*;
-        
-        target_delta_in_seconds := 1.0 / wanted_framerate;
-        seconds_to_wait := target_delta_in_seconds - delta_seconds_since_last_frame;
-        milliseconds_to_wait := cast(s32)(1000*seconds_to_wait) - 1; // 1ms margin
-        if milliseconds_to_wait < 0 then milliseconds_to_wait = 0;
-    
-        Basic.sleep_milliseconds(milliseconds_to_wait);
-    }
-    
-    #scope_module
-    Windows :: #import "Windows";
-    
-    // We store the original context.input_handler.window_proc in existing_window_proc,
-    // so we can call it from our function my_window_proc() which we are replacing context.input_handler.window_proc with
-    // setup_context_proc: () -> ();
-    window_proc: (hwnd: Windows.HWND, message: u32, wParam: Windows.WPARAM, lParam: Windows.LPARAM) -> s64 #c_call;
-    update_proc: () -> ();
-    saved_context: *#Context;
-    is_dragging_window := false;
-    
-    windows_update_thread: T.Thread;
-    hwnd: Windows.HWND;
-    last_time: *float64; // Value you update in update_proc to measure times between frames
-
-    // This is the Windows message pump. we intecept a few messages here, but pass the rest on to existing_window_proc
-    my_window_proc :: (hwnd: Windows.HWND, message: u32, wParam: Windows.WPARAM, lParam: Windows.LPARAM) -> s64 #c_call {
-        WM_ENTERSIZEMOVE :: 0x0231;
-        WM_EXITSIZEMOVE  :: 0x0232;
-        if message == {
-        case WM_ENTERSIZEMOVE; is_dragging_window = true;  return 0;
-        case WM_EXITSIZEMOVE;  is_dragging_window = false; return 0;
-        case Windows.WM_PAINT; push_context saved_context {
-            Windows.ValidateRect(hwnd, null); // Notify Windows we have rendered our application
-            update_proc();
-            return 0;
-        }
-        case Windows.WM_ERASEBKGND; return 1; // Notify Windows we have erased our background, if we do not, the window will flicker during move
-        }
-        return window_proc(hwnd, message, wParam, lParam);
-    }
-    
-    DEFAULT_FRAME_TIME :: 1.0/30;
-    get_vsync_frame_time :: () -> float {
-        using Windows;
-        
-        QPC_TIME        :: u64;
-        DWM_FRAME_COUNT :: u64;
-        UNSIGNED_RATIO  :: struct {
-            uiNumerator   : u32;
-            uiDenominator : u32;
-        }
-        DWM_TIMING_INFO :: struct {
-            cbSize                    : u32 #align 1;
-        
-            rateRefresh               : UNSIGNED_RATIO #align 1;
-            qpcRefreshPeriod          : u64 #align 1;
-        
-            rateCompose               : UNSIGNED_RATIO #align 1;
-            qpcVBlank                 : u64 #align 1;
-        
-            cRefresh                  : u64 #align 1;
-            cDXRefresh                : u32 #align 1;
-        
-            qpcCompose                : u64 #align 1;
-            cFrame                    : u64 #align 1;
-            cDXPresent                : u32 #align 1;
-        
-            cRefreshFrame             : u64 #align 1;
-            cFrameSubmitted           : u64 #align 1;
-            cDXPresentSubmitted       : u32 #align 1;
-        
-            cFrameConfirmed           : u64 #align 1;
-            cDXPresentConfirmed       : u32 #align 1;
-        
-            cRefreshConfirmed         : u64 #align 1;
-            cDXRefreshConfirmed       : u32 #align 1;
-        
-            cFramesLate               : u64 #align 1;
-            cFramesOutstanding        : u32 #align 1;
-        
-            cFrameDisplayed           : u64 #align 1;
-            qpcFrameDisplayed         : u64 #align 1;
-        
-            cRefreshFrameDisplayed    : u64 #align 1;
-            cFrameComplete            : u64 #align 1;
-            qpcFrameComplete          : u64 #align 1;
-        
-            cFramePending             : u64 #align 1;
-            qpcFramePending           : u64 #align 1;
-        
-            cFramesDisplayed          : u64 #align 1;
-            cFramesComplete           : u64 #align 1;
-            cFramesPending            : u64 #align 1;
-            cFramesAvailable          : u64 #align 1;
-            cFramesDropped            : u64 #align 1;
-            cFramesMissed             : u64 #align 1;
-        
-            cRefreshNextDisplayed     : u64 #align 1;
-            cRefreshNextPresented     : u64 #align 1;
-            cRefreshesDisplayed       : u64 #align 1;
-            cRefreshesPresented       : u64 #align 1;
-            cRefreshStarted           : u64 #align 1;
-        
-            cPixelsReceived           : u64 #align 1;
-            cPixelsDrawn              : u64 #align 1;
-            cBuffersEmpty             : u64 #align 1;
-        };
-        
-        dwmapi :: #library,system "dwmapi";
-        DwmGetCompositionTimingInfo :: (hwnd: HWND, pTimingInfo: *DWM_TIMING_INFO) -> HRESULT #foreign dwmapi;
-        
-        // Get DWM composition timing info
-        info: DWM_TIMING_INFO;
-        info.cbSize = size_of(DWM_TIMING_INFO);
-        
-        hr := DwmGetCompositionTimingInfo(null, *info);
-        if FAILED(hr) {
-        text := System.get_error_string(xx,no_check hr);
-            Basic.log_error("DwmGetCompositionTimingInfo failed (%) %", hr, text);
-            return DEFAULT_FRAME_TIME;
-        }
-        
-        if info.qpcRefreshPeriod <= 0 {
-            Basic.log_error("qpcRefreshPeriod is invalid or zero");
-            return DEFAULT_FRAME_TIME;
-        }
-        
-        // Convert QPC ticks to seconds
-        freq: LARGE_INTEGER;
-        if !QueryPerformanceFrequency(*freq.QuadPart) {
-            Basic.log_error("QueryPerformanceFrequency failed");
-            return DEFAULT_FRAME_TIME;
-        }
-        
-        if freq.QuadPart <= 0 {
-            Basic.log_error("QueryPerformanceFrequency returned invalid frequency");
-            return DEFAULT_FRAME_TIME;
-        }
-        
-        frame_time := cast(float)info.qpcRefreshPeriod / cast(float)freq.QuadPart;
-        return frame_time;
-    }
-    
-    moving_window_framerate: int;
-    windows_update_thread_function :: (thread: *T.Thread) -> s64 {
-        user32 :: #system_library "user32";
-        InvalidateRect :: (hWnd: Windows.HWND, rect: *Windows.RECT, erase: bool) -> bool #foreign user32;
-        while (hwnd) {
-            delta_seconds_since_last_frame := Basic.seconds_since_init() - last_time.*;
-            target_delta_in_seconds := 1.0/moving_window_framerate;
-            // target_delta_in_seconds := ifx moving_window_framerate
-            //     then 1.0/moving_window_framerate
-            //     else get_vsync_frame_time();
-
-            // If for any reason the application is late to update, we issue an update from this thread.
-            // Will when something has stalled the message pump. For instance when the user has opened the System Menu
-            force_update := delta_seconds_since_last_frame > target_delta_in_seconds + 0.002; // Add some margin here 0.002 sec, we only want to use this path when necessary
-
-            if   is_dragging_window || force_update
-            then InvalidateRect(hwnd, null, false); // Will make windows send WM_PAINT so we can run update_proc()
-            
-            sleep_to_next_frame(moving_window_framerate);
-        }
-        return 0;
-    }
-    #scope_export
-} else {
-    create_smooth_resize_window :: create_window;
 }
 
 #scope_file
