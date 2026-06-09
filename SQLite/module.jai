@@ -1,10 +1,12 @@
-#if OS == .WINDOWS {
-    #load "windows/windows.jai";
-} else #if OS == .MACOS {
-    #load "macos/macos.jai";
-} else #if OS == .LINUX {
-    #load "linux/linux.jai";
-}
+// #if OS == .WINDOWS {
+//     #load "windows/windows.jai";
+// } else #if OS == .MACOS {
+//     #load "macos/macos.jai";
+// } else #if OS == .LINUX {
+//     #load "linux/linux.jai";
+// }
+
+#load "bindings.jai";
 
 Generator_Options :: struct {
     // Since we open the dbs at compile time and we want the paths to be valid at runtime, you can pass in the
