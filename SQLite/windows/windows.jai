@@ -7620,10 +7620,3 @@ fts5_api :: struct {
 
 #import "Basic"; // For push_context
 
-#if CPU == .X64 {
-    sqlite3_lib :: #library,no_static_library "bin/x64/sqlite3";
-    // sqlite3_lib :: #library,no_dll "bin/x64/sqlite3_lib";
-    // sqlite3_lib :: #library,no_static_library "../tests/sqlite3";
-} else #if CPU == .ARM64 {
-    #assert false "Windows ARM64 is not supported, but you might be able to compile for that!";
-}
